@@ -2,13 +2,16 @@
 
 [简体中文](README.md)
 
-Walkman Sync is a foobar2000 component for Windows x64. It sends tracks and playlists over USB to MTP devices and players in mass-storage mode. You can copy the original files or transcode them, and manage playlist subscriptions separately for each device.
+Walkman Sync works with 32-bit and 64-bit foobar2000 for Windows. It sends tracks and playlists over USB to MTP devices and players in mass-storage mode. You can copy the original files or transcode them, and manage playlist subscriptions separately for each device.
 
 ## Install
 
-Download `foo_walkman_sync.fb2k-component` from [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest). Install it under **Preferences → Components**, then restart foobar2000.
+Download the package that matches **your foobar2000 installation** from [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest). Install it under **Preferences → Components**, then restart foobar2000.
 
-To enable the playlist menu in the foobox sidebar, open PowerShell in your foobar2000 profile folder and run the following command. Then reload the foobox panel. Run the script again after upgrading from 0.4.2 to update the playlist menu translations.
+- For 64-bit foobar2000, choose `foo_walkman_sync.fb2k-component`.
+- For 32-bit foobar2000, choose the file ending in `-x86.fb2k-component`.
+
+To enable the foobox sidebar menu, run the following command in PowerShell from your foobar2000 profile folder, then reload the panel. For 32-bit foobar2000, replace `user-components-x64` with `user-components`.
 
 ```powershell
 & '.\user-components-x64\foo_walkman_sync\foobox\install-foobox.ps1' -ProfilePath (Get-Location).Path
@@ -24,3 +27,9 @@ To enable the playlist menu in the foobox sidebar, open PowerShell in your fooba
 Each device has its own encoding, DSP, and resampling settings. Place command-line encoders in the `encoders` folder next to the foobar2000 executable. Playlists on the same device can reuse tracks already transferred. Unsubscribing keeps the files on the device.
 
 The logical CPU count sets the parallel transcoding limit. Tracks are written to each device one at a time.
+
+## Development
+
+From the workspace root alongside the foobar2000 SDK, run `./walkman/build.ps1` for x64 or `./walkman/build.ps1 -Architecture x86` for x86. The packages are written to `build/x64/` and `build/x86/` respectively.
+
+[Project layout and tests (Chinese)](docs/layout.md) · [Code review (Chinese)](docs/review.md)

@@ -113,6 +113,12 @@ class Wave {
             if (!audio_chunk::g_toFixedPoint(chunk.get_data(), buf.get_ptr(), count, w.wBitsPerSample,
                                              format.Samples.wValidBitsPerSample))
                 throw std::runtime_error(tr("restoreDepth"));
+            // The SDK emits signed PCM, but RIFF/WAVE uses offset binary at 8 bits.
+            if (w.wBitsPerSample == 8) {
+                auto samples = static_cast<unsigned char *>(buf.get_ptr());
+                for (size_t i = 0; i < count; ++i)
+                    samples[i] ^= 0x80;
+            }
         } else if (!chunk.to_raw_data(buf, 32))
             throw std::runtime_error(tr("pcmFailed"));
         size += buf.get_size();

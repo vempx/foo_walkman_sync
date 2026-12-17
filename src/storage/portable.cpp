@@ -1,4 +1,6 @@
 #include "sync.h"
+#include "directory_index.h"
+#include <foobar2000/SDK/hasher_md5.h>
 #include <atlbase.h>
 #include <PortableDeviceApi.h>
 #include <PortableDevice.h>
@@ -39,6 +41,7 @@ struct Obj {
 };
 class Session {
   public:
+    DirectoryIndex<Obj> index;
     CComPtr<IPortableDevice> device;
     CComPtr<IPortableDeviceContent> content;
     CComPtr<IPortableDeviceProperties> properties;
@@ -107,14 +110,11 @@ class Session {
         PropVariantClear(&pv);
         return obj;
     }
-    std::optional<Obj> find(const S &parent, const S &name) {
-        auto w = wide(name);
-        for (auto &id : children(parent)) {
-            auto obj = object(id);
-            if (CompareStringOrdinal(wide(obj.name).c_str(), -1, w.c_str(), -1, TRUE) == CSTR_EQUAL)
-                return obj;
-        }
-        return {};
+    std::optional<Obj> find(const S &parent, const S &name, abort_callback &abort, bool cached = false) {
+        return index.find(parent, wide(name), cached,
+                          [&](const S &id) { return children(id); },
+                          [&](const S &id) { abort.check(); return object(id); },
+                          [](const Obj &obj) { return wide(obj.name); });
     }
     S folder(const S &parent, const S &name) {
         auto v = make<IPortableDeviceValues>(CLSID_PortableDeviceValues);
@@ -127,9 +127,11 @@ class Session {
         check(content->CreateObjectWithPropertiesOnly(v, &object), "Create MTP folder");
         auto id = utf(object);
         CoTaskMemFree(object);
+        index.added(parent, wide(name), this->object(id));
         return id;
     }
-    void renameObject(const S &id, const S &name) {
+    void renameObject(const S &parent, const S &id, const S &name) {
+        index.invalidate(parent);
         auto v = make<IPortableDeviceValues>(CLSID_PortableDeviceValues);
         str(v, WPD_OBJECT_ORIGINAL_FILE_NAME, name);
         str(v, WPD_OBJECT_NAME, name);
@@ -138,7 +140,8 @@ class Session {
         if (object(id).name != name)
             throw std::runtime_error(tr("renameRejected"));
     }
-    void discard(const S &id) {
+    void discard(const S &parent, const S &id) {
+        index.invalidate(parent);
         auto ids = make<IPortableDevicePropVariantCollection>(CLSID_PortableDevicePropVariantCollection);
         CComVariant value(wide(id).c_str());
         PROPVARIANT pv{};
@@ -153,7 +156,8 @@ class Session {
             return sizeValue(attrs, WPD_RESOURCE_ATTRIBUTE_TOTAL_SIZE);
         return {};
     }
-    uint64_t readBack(const S &id, abort_callback &abort, const fs::path *source = nullptr) {
+    uint64_t readBack(const S &id, abort_callback &abort, const fs::path *source = nullptr,
+                      stream_writer *digest = nullptr) {
         CComPtr<IStream> input;
         DWORD optimal = 0;
         check(resources->GetStream(wide(id).c_str(), WPD_RESOURCE_DEFAULT, STGM_READ, &optimal, &input),
@@ -176,6 +180,7 @@ class Session {
                 if (local.gcount() != got || memcmp(remote.data(), expected.data(), got))
                     throw std::runtime_error(message("verifyMismatch", {std::to_string(total)}));
             }
+            if (digest && got) digest->write(remote.data(), got, abort);
             total += got;
             if (!got || hr == S_FALSE)
                 return total;
@@ -245,6 +250,7 @@ class Session {
             abort.check();
             check(stream->Commit(STGC_DEFAULT), "Commit MTP file");
         } catch (...) {
+            index.invalidate(parent);
             stream->Revert();
             stream.Release();
             if (FAILED(writeError)) {
@@ -253,7 +259,7 @@ class Session {
                 for (int attempt = 0; attempt < 3; ++attempt) {
                     abort.sleep(0.15);
                     try {
-                        auto found = find(parent, name);
+                        auto found = find(parent, name, abort);
                         if (found && readBack(found->id, abort, &src) == expected) {
                             found->size = expected;
                             found->hasSize = true;
@@ -278,7 +284,9 @@ class Session {
         stream.Release();
         try {
             auto written = object(id);
-            if (!written.hasSize || written.size != expected) {
+            // Verify the playlist bytes while the original still has its name.
+            // A matching WPD size alone is insufficient for a staged replacement.
+            if (playlistFile(name) || !written.hasSize || written.size != expected) {
                 const auto actual = readBack(id, abort, &src);
                 if (actual != expected)
                     throw std::runtime_error(message("sizeVerification", {std::to_string(expected), std::to_string(actual)}));
@@ -288,10 +296,11 @@ class Session {
             if (CompareStringOrdinal(wide(written.name).c_str(), -1, wide(name).c_str(), -1, TRUE) !=
                 CSTR_EQUAL)
                 throw std::runtime_error(message("renamedUnexpected", {written.name}));
+            index.added(parent, wide(name), written);
             return written;
         } catch (...) {
             try {
-                discard(id);
+                discard(parent, id);
             } catch (const std::exception &e) {
                 console::print(e.what());
             }
@@ -343,82 +352,109 @@ std::vector<Match> enumerate() {
 class Portable final : public Storage {
     Session session;
     S storage, root;
-    std::map<S, S> dirs;
-    std::pair<S, S> split(const S &rel, bool create) {
+    std::pair<S, S> split(const S &rel, bool create, abort_callback &abort, bool cached) {
         auto path = fs::path(wide(normalizeRelative(root + "\\" + rel)));
         S id = storage;
         for (auto &part : path.parent_path()) {
             auto name = utf(part.wstring());
-            auto key = id + "\n" + name;
-            if (auto it = dirs.find(key); it != dirs.end()) {
-                id = it->second;
-                continue;
-            }
-            auto child = session.find(id, name);
+            auto child = session.find(id, name, abort, cached);
             if (child && child->type != WPD_CONTENT_TYPE_FOLDER)
                 throw std::runtime_error(tr("directoryOccupied"));
             if (!child && !create)
                 return {"", {}};
             id = child ? child->id : session.folder(id, name);
-            dirs.emplace(key, id);
         }
         return {id, utf(path.filename().wstring())};
+    }
+    Stamp inspect(const Obj &obj, abort_callback &abort) {
+        if (obj.type == WPD_CONTENT_TYPE_FOLDER)
+            throw std::runtime_error(tr("pathIsFolder"));
+        if (playlistFile(obj.name)) {
+            // Object IDs and WPD timestamps alone cannot identify edits of equal length.
+            stream_writer_hasher_md5 hash;
+            auto actual = session.readBack(obj.id, abort, nullptr, &hash);
+            if (obj.hasSize && obj.size && obj.size != actual)
+                throw std::runtime_error(tr("fileChanged"));
+            auto stamp = session.stamp(obj, actual);
+            stamp.digest = hash.result().asString().c_str();
+            return stamp;
+        }
+        auto size = session.resourceSize(obj.id);
+        if (!size && obj.hasSize && obj.size)
+            size = obj.size;
+        if (!size || (*size == 0 && obj.hasSize && obj.size != 0))
+            size = session.readBack(obj.id, abort);
+        return session.stamp(obj, *size);
+    }
+    Stamp uploadedStamp(const Obj &file, abort_callback &abort) {
+        if (playlistFile(file.name)) return inspect(file, abort);
+        return session.stamp(file, file.size);
     }
 
   public:
     Portable(const Match &m, const S &path) : session(m.pnp, true), storage(m.id), root(path) {}
-    std::optional<Stamp> stat(const S &rel) override {
-        auto [parent, name] = split(rel, false);
+    std::optional<Stamp> stat(const S &rel, abort_callback &abort, bool cached) override {
+        auto [parent, name] = split(rel, false, abort, cached);
         if (parent.empty())
             return {};
-        auto obj = session.find(parent, name);
+        auto obj = session.find(parent, name, abort, cached);
         if (!obj)
             return {};
-        auto size = session.resourceSize(obj->id);
-        if (!size && obj->hasSize && obj->size)
-            size = obj->size;
-        if (!size || (*size == 0 && obj->hasSize && obj->size != 0))
-            size = session.readBack(obj->id, fb2k::noAbort);
-        return session.stamp(*obj, *size);
+        return inspect(*obj, abort);
     }
-    Stamp put(const S &rel, const fs::path &src, bool replace, abort_callback &abort) override {
-        auto [parent, name] = split(rel, true);
-        auto old = session.find(parent, name);
-        if (old && !replace)
-            throw std::runtime_error(tr("fileExists"));
-        if (!old) {
-            auto file = session.upload(parent, name, src, abort);
-            return session.stamp(file, file.size);
+    Stamp put(const S &rel, const fs::path &src, const std::optional<Stamp> &expected,
+              abort_callback &abort) override {
+        auto [parent, name] = split(rel, !expected, abort, !expected && !playlistFile(rel));
+        if (parent.empty())
+            throw std::runtime_error(tr("fileChanged"));
+        // Re-enumerate before any write, including create-only uploads. A stale negative
+        // lookup must not authorize the driver to overwrite an external file.
+        auto old = session.find(parent, name, abort);
+        if (!expected) {
+            if (old) throw std::runtime_error(tr("fileExists"));
+            return uploadedStamp(session.upload(parent, name, src, abort), abort);
         }
+        if (!old || inspect(*old, abort) != *expected)
+            throw std::runtime_error(tr("fileChanged"));
         auto tmp = "walkman-" + unique() + utf(fs::path(wide(name)).extension().wstring());
         auto uploaded = session.upload(parent, tmp, src, abort);
         const auto &stage = uploaded.id;
         auto backup = "walkman-backup-" + unique() + ".bak";
         try {
-            session.renameObject(old->id, backup);
+            auto [currentParent, currentName] = split(rel, false, abort, false);
+            if (currentParent != parent)
+                throw std::runtime_error(tr("fileChanged"));
+            auto current = session.find(currentParent, currentName, abort);
+            if (!current || current->id != old->id || inspect(*current, abort) != *expected)
+                throw std::runtime_error(tr("fileChanged"));
+            abort.check();
+            session.renameObject(parent, old->id, backup);
         } catch (...) {
-            session.discard(stage);
+            session.discard(parent, stage);
             throw;
         }
         try {
-            session.renameObject(stage, name);
+            session.renameObject(parent, stage, name);
         } catch (...) {
-            session.renameObject(old->id, name);
-            session.discard(stage);
+            session.renameObject(parent, old->id, name);
+            session.discard(parent, stage);
             throw;
         }
-        session.discard(old->id);
-        return session.stamp(session.object(stage), uploaded.size);
+        session.discard(parent, old->id);
+        auto file = session.object(stage);
+        file.size = uploaded.size;
+        return uploadedStamp(file, abort);
     }
-    void rename(const S &from, const S &to) override {
-        auto [parent, name] = split(from, false);
-        auto [dest, newName] = split(to, false);
-        if (parent.empty() || parent != dest || session.find(dest, newName))
+    void rename(const S &from, const S &to, const Stamp &expected, abort_callback &abort) override {
+        auto [parent, name] = split(from, false, abort, false);
+        auto [dest, newName] = split(to, false, abort, false);
+        if (parent.empty() || parent != dest || session.find(dest, newName, abort))
             throw std::runtime_error(tr("renameConflict"));
-        auto obj = session.find(parent, name);
-        if (!obj)
-            throw std::runtime_error(tr("oldPlaylistMissing"));
-        session.renameObject(obj->id, newName);
+        auto obj = session.find(parent, name, abort);
+        if (!obj || inspect(*obj, abort) != expected)
+            throw std::runtime_error(tr("fileChanged"));
+        abort.check();
+        session.renameObject(parent, obj->id, newName);
     }
 };
 } // namespace

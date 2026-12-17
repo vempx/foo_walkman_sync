@@ -2,13 +2,16 @@
 
 [English](README.en.md)
 
-适用于 Windows x64 版 foobar2000 的组件，可通过 USB 将歌曲和播放列表单向同步到 MTP 设备或 U 盘模式的播放器。支持原文件传输、转码和按设备订阅歌单。
+适用于 Windows 32 位及 64 位 foobar2000 的组件，可通过 USB 将歌曲和播放列表单向同步到 MTP 设备或 U 盘模式的播放器。支持原文件传输、转码和按设备订阅歌单。
 
 ## 安装
 
-从 [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest) 下载 `foo_walkman_sync.fb2k-component`，在 foobar2000 的「参数选项 → 组件」中安装并重启。
+从 [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest) 下载与 **foobar2000 位数**匹配的安装包，在「参数选项 → 组件」中安装并重启。
 
-使用 foobox 左侧播放列表菜单时，打开 foobar2000 配置目录，在该目录的 PowerShell 中运行以下命令，然后重新加载面板。
+- 64 位请选择 `foo_walkman_sync.fb2k-component`。
+- 32 位请选择文件名以 `-x86.fb2k-component` 结尾的安装包。
+
+如需使用 foobox 左侧播放列表菜单，在 foobar2000 配置目录的 PowerShell 中运行以下命令，然后重新加载面板。32 位版请将 `user-components-x64` 改为 `user-components`。
 
 ```powershell
 & '.\user-components-x64\foo_walkman_sync\foobox\install-foobox.ps1' -ProfilePath (Get-Location).Path
@@ -26,3 +29,9 @@
 每台设备可分别设置传输格式、编码器、DSP 和降采样规则。转码使用的命令行编码器可放在 foobar2000 程序目录下的 `encoders` 文件夹中。同一设备上的多张歌单可以复用已传输的歌曲；取消订阅会保留设备中的文件。
 
 组件按 CPU 逻辑线程数并行转码，向同一设备逐首写入歌曲。
+
+## 开发
+
+在包含 foobar2000 SDK 的工作区根目录运行 `./walkman/build.ps1` 构建 64 位版，或运行 `./walkman/build.ps1 -Architecture x86` 构建 32 位版。安装包分别位于 `build/x64/` 和 `build/x86/`。
+
+[目录调整与构建测试](docs/layout.md) · [代码审查与改进建议](docs/review.md)

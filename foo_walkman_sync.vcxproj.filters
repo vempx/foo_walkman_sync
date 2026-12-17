@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="src">
+      <UniqueIdentifier>{7B10322D-A6A4-485D-9958-D93F9EF55E48}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\audio">
+      <UniqueIdentifier>{5FF8D3E4-A992-4275-BBC3-3AFC4A184A07}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\storage">
+      <UniqueIdentifier>{4ECF3E82-D136-4BBF-8C7F-B6D96A3D60D3}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\ui">
+      <UniqueIdentifier>{A681BA95-0112-44D0-B40A-34B467DC9C12}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="src\i18n">
+      <UniqueIdentifier>{94ADFCE4-9081-4805-91B1-FDF2C9FA5036}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="resources">
+      <UniqueIdentifier>{1A04D2C1-6957-474D-A16D-20481E79BDD1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="integrations">
+      <UniqueIdentifier>{C9CD8902-F873-464A-937F-A49195BA0367}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="integrations\foobox">
+      <UniqueIdentifier>{F869FBDB-7FE3-46AA-9963-9A1129CF7649}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="src\main.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\commands.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClInclude Include="src\storage\directory_index.h">
+      <Filter>src\storage</Filter>
+    </ClInclude>
+    <ClInclude Include="src\sync.h">
+      <Filter>src</Filter>
+    </ClInclude>
+    <ClCompile Include="src\transfer.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="src\audio\codecs.cpp">
+      <Filter>src\audio</Filter>
+    </ClCompile>
+    <ClCompile Include="src\audio\encode.cpp">
+      <Filter>src\audio</Filter>
+    </ClCompile>
+    <ClCompile Include="src\storage\db.cpp">
+      <Filter>src\storage</Filter>
+    </ClCompile>
+    <ClCompile Include="src\storage\portable.cpp">
+      <Filter>src\storage</Filter>
+    </ClCompile>
+    <ClCompile Include="src\storage\storage.cpp">
+      <Filter>src\storage</Filter>
+    </ClCompile>
+    <ClCompile Include="src\ui\settings.cpp">
+      <Filter>src\ui</Filter>
+    </ClCompile>
+    <ClCompile Include="src\i18n\language.cpp">
+      <Filter>src\i18n</Filter>
+    </ClCompile>
+    <ClInclude Include="src\i18n\language.h">
+      <Filter>src\i18n</Filter>
+    </ClInclude>
+    <None Include="src\i18n\strings.inc">
+      <Filter>src\i18n</Filter>
+    </None>
+    <ResourceCompile Include="resources\dialogs.rc">
+      <Filter>resources</Filter>
+    </ResourceCompile>
+    <ClInclude Include="resources\resource.h">
+      <Filter>resources</Filter>
+    </ClInclude>
+    <None Include="integrations\foobox\foobox-menu.js">
+      <Filter>integrations\foobox</Filter>
+    </None>
+    <None Include="integrations\foobox\install-foobox.ps1">
+      <Filter>integrations\foobox</Filter>
+    </None>
+  </ItemGroup>
+</Project>

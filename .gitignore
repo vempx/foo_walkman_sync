@@ -1,3 +1,4 @@
 /foo_walkman_sync/
 /.vs/
 *.user
+__pycache__/

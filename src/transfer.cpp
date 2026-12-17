@@ -68,28 +68,31 @@ Song prepare(metadb_handle_ptr h, const Device &device, titleformat_object::ptr 
     file_info_impl info;
     if (!h->get_info(info)) {
         input_info_reader::ptr reader;
-        input_entry::g_open_for_info_read(reader, {}, h->get_path(), fb2k::noAbort);
-        reader->get_info(sub, info, fb2k::noAbort);
+        input_entry::g_open_for_info_read(reader, {}, h->get_path(), abort);
+        reader->get_info(sub, info, abort);
     }
     bool cue = !_stricmp(ext.c_str(), ".cue");
     s.mode = transferMode(device, info, sub, ext);
     s.signature = stampSource(src);
     if (cue) {
-        std::istringstream lines(read(src));
+        auto sheet = read(src);
+        if (sheet.starts_with("\xef\xbb\xbf"))
+            sheet.erase(0, 3);
+        std::istringstream lines(std::move(sheet));
         S line;
         while (std::getline(lines, line)) {
             auto begin = line.find_first_not_of(" \t");
-            if (begin == S::npos || _strnicmp(line.c_str() + begin, "FILE ", 5))
+            if (begin == S::npos || line.size() <= begin + 4 ||
+                _strnicmp(line.c_str() + begin, "FILE", 4) ||
+                (line[begin + 4] != ' ' && line[begin + 4] != '\t'))
                 continue;
-            auto value = line.substr(begin + 5);
-            auto quoted = value.find('"');
-            S ref;
-            if (quoted != S::npos) {
-                auto end = value.find('"', quoted + 1);
-                if (end != S::npos)
-                    ref = value.substr(quoted + 1, end - quoted - 1);
-            } else
-                ref = value.substr(0, value.find_first_of(" \t\r"));
+            auto first = line.find_first_not_of(" \t", begin + 4);
+            if (first == S::npos)
+                continue;
+            bool quoted = line[first] == '"';
+            if (quoted) ++first;
+            auto end = quoted ? line.find('"', first) : line.find_first_of(" \t\r", first);
+            auto ref = line.substr(first, end - first);
             if (!ref.empty())
                 s.signature += "|" + stampSource(src.parent_path() / wide(ref));
         }
@@ -109,6 +112,10 @@ Song prepare(metadb_handle_ptr h, const Device &device, titleformat_object::ptr 
     if (s.mode == Song::extract) {
         s.signature += "|flac";
     }
+    // Do not silently reuse 8-bit exports made with the old signed WAV samples.
+    if ((s.mode == Song::extract || (s.mode == Song::convert && device.output().bits == 0)) &&
+        info.info_get_int("bitspersample") == 8)
+        s.signature += "|pcm8u";
     if (auto cover = transferCover(s, abort)) {
         s.coverHash = coverHash(cover);
         s.signature += "|front:" + s.coverHash;
@@ -145,8 +152,38 @@ struct Entry {
 };
 struct Manifest {
     S id, name;
+    size_t total;
     std::vector<Entry *> order;
+    struct Output {
+        S content = "#EXTM3U\r\n";
+        size_t ready = 0;
+    };
+    Output render() const {
+        Output output;
+        auto &[content, ready] = output;
+        for (const auto *item : order) {
+            if (!item->ok) continue;
+            const auto &s = item->song;
+            content += "#EXTINF:" + std::to_string(s.seconds) + "," + s.title + "\r\n";
+            if (s.rel.starts_with('#')) content += ".\\";
+            content += s.rel + "\r\n";
+            ++ready;
+        }
+        return output;
+    }
 };
+using Entries = std::map<S, Entry, IgnoreCase>;
+bool sameName(const S &a, const S &b) {
+    return CompareStringOrdinal(wide(a).c_str(), -1, wide(b).c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+bool confirmPlaylist(const S &prompt) {
+    bool approved = false;
+    fb2k::inMainThreadSynchronous2([&] {
+        approved = MessageBoxW(core_api::get_main_window(), wide(prompt).c_str(), L"Walkman Sync",
+                               MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+    });
+    return approved;
+}
 struct ComScope {
     const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ~ComScope() { if (SUCCEEDED(result)) CoUninitialize(); }
@@ -174,7 +211,6 @@ std::future<EncodedTrack> encodeAsync(const Song &song, const Device &device, ab
 }
 struct PendingUpload {
     Entry &entry;
-    bool replace;
     std::future<EncodedTrack> encoded;
     // The worker borrows the song, device, and abort callback from this sync.
     ~PendingUpload() { if (encoded.valid()) encoded.wait(); }
@@ -185,22 +221,20 @@ class Transfer : public threaded_process_callback {
     std::vector<List> lists;
     S report;
     size_t reused = 0, written = 0, playlists = 0;
-    Transfer(Device d) : device(std::move(d)) {}
-    void work(threaded_process_status &status, abort_callback &abort) {
-        auto target = connect(device);
-        Db db;
-        auto scope = device.id + "\n" + device.root;
+    const bool automatic;
+    const S scope;
+    Transfer(Device d, bool autoRun) : device(std::move(d)), automatic(autoRun),
+                                      scope(device.id + "\n" + device.root) {}
+    void problem(const S &label, const std::exception &e) {
+        report += label + " — " + e.what() + "\n";
+    }
+    void prepareLists(Entries &entries, std::vector<Manifest> &manifests, abort_callback &abort) {
         titleformat_object::ptr pattern;
         if (!titleformat_compiler::get()->compile(pattern, device.pattern.c_str()))
             throw std::runtime_error(tr("invalidPattern"));
-        std::map<S, Entry, IgnoreCase> entries;
-        std::vector<Manifest> manifests;
-        auto problem = [&](const S &label, const std::exception &e) {
-            report += label + " — " + e.what() + "\n";
-        };
         for (auto &list : lists) {
             Manifest *manifest = list.id.empty() ? nullptr :
-                &manifests.emplace_back(Manifest{list.id, safeLeaf(list.name) + ".m3u8", {}});
+                &manifests.emplace_back(Manifest{list.id, safeLeaf(list.name) + ".m3u8", list.items.get_count(), {}});
             for (auto h : list.items) {
                 abort.check();
                 try {
@@ -219,13 +253,47 @@ class Transfer : public threaded_process_callback {
                 }
             }
         }
-        auto record = [&](Entry &e, const Stamp &stamp, const char *origin) {
-            auto &s = e.song;
-            db.query("INSERT OR REPLACE INTO track VALUES(?,?,?,?,?,?)",
-                     {scope, s.rel, s.identity, s.signature, stamp.key(), origin});
-            e.ok = true;
-        };
-        auto send = [&](Entry &e, bool replace, EncodedTrack encoded) {
+    }
+    void record(Db &db, Entry &e, const Stamp &stamp, const char *origin) {
+        const auto &s = e.song;
+        db.query("INSERT OR REPLACE INTO track VALUES(?,?,?,?,?,?)",
+                 {scope, s.rel, s.identity, s.signature, stamp.key(), origin});
+        e.ok = true;
+    }
+    std::set<S> resolveConflicts(Entries &entries, Storage &target, Db &db, abort_callback &abort) {
+        std::vector<S> conflicts;
+        for (const auto &[rel, e] : entries)
+            if (e.conflict) conflicts.push_back(rel);
+        if (conflicts.empty()) return {};
+        std::set<S> overwrite;
+        abort.check();
+        if (!automatic)
+            fb2k::inMainThreadSynchronous2([&] { overwrite = chooseConflicts(conflicts); });
+        for (const auto &rel : conflicts) {
+            abort.check();
+            if (automatic) {
+                report += rel + " — " + tr("syncConflict") + "\n";
+                continue;
+            }
+            if (overwrite.contains(rel)) continue;
+            auto &entry = entries.at(rel);
+            try {
+                auto stamp = target.stat(rel, abort);
+                if (!stamp || stamp != entry.conflict)
+                    throw std::runtime_error(tr("skipChanged"));
+                record(db, entry, *stamp, "adopted");
+                ++reused;
+            } catch (const exception_aborted &) {
+                throw;
+            } catch (const std::exception &ex) {
+                problem(rel, ex);
+            }
+        }
+        return overwrite;
+    }
+    void uploadTracks(Entries &entries, Storage &target, Db &db, threaded_process_status &status,
+                      abort_callback &abort) {
+        auto send = [&](Entry &e, EncodedTrack encoded) {
             auto &s = e.song;
             fs::path src = encoded.temp ? encoded.path : fs::path(wide(s.path));
             if (!encoded.warning.empty())
@@ -252,12 +320,8 @@ class Transfer : public threaded_process_callback {
                     editor->commit(abort);
                 }
             }
-            auto before = target->stat(s.rel);
-            if (replace ? (!before || !e.conflict || before->key() != e.conflict->key())
-                        : before.has_value())
-                throw std::runtime_error(tr("fileChanged"));
-            auto stamp = target->put(s.rel, src, replace, abort);
-            record(e, stamp, "sent");
+            auto stamp = target.put(s.rel, src, e.conflict, abort);
+            record(db, e, stamp, "sent");
             ++written;
         };
         const size_t parallelism = std::max(1u, pfc::getOptimalWorkerThreadCount());
@@ -272,7 +336,7 @@ class Transfer : public threaded_process_callback {
                 abort.check();
                 auto encoded = upload.encoded.valid() ? upload.encoded.get() : EncodedTrack{};
                 abort.check();
-                send(upload.entry, upload.replace, std::move(encoded));
+                send(upload.entry, std::move(encoded));
             } catch (const exception_aborted &) {
                 throw;
             } catch (const std::exception &ex) {
@@ -281,11 +345,11 @@ class Transfer : public threaded_process_callback {
             pending.pop_front();
             advance();
         };
-        auto queueUpload = [&](Entry &entry, bool replace) {
+        auto queueUpload = [&](Entry &entry) {
             if (pending.size() == parallelism)
                 uploadNext();
             abort.check();
-            pending.emplace_back(entry, replace);
+            pending.emplace_back(entry);
             try {
                 pending.back().encoded = encodeAsync(entry.song, device, abort);
             } catch (...) {
@@ -295,13 +359,12 @@ class Transfer : public threaded_process_callback {
             if (pending.size() == 1 && entry.song.mode == Song::copy)
                 uploadNext();
         };
-        std::vector<S> conflicts;
         for (auto &[rel, e] : entries) {
             abort.check();
             try {
-                auto stamp = target->stat(rel);
+                auto stamp = target.stat(rel, abort, true);
                 if (!stamp) {
-                    queueUpload(e, false);
+                    queueUpload(e);
                     continue;
                 }
                 auto &s = e.song;
@@ -315,7 +378,6 @@ class Transfer : public threaded_process_callback {
                     continue;
                 }
                 e.conflict = stamp;
-                conflicts.push_back(rel);
             } catch (const exception_aborted &) {
                 throw;
             } catch (const std::exception &ex) {
@@ -324,82 +386,128 @@ class Transfer : public threaded_process_callback {
             }
         }
         while (!pending.empty()) uploadNext();
-        std::set<S> overwrite;
-        if (!conflicts.empty())
-            fb2k::inMainThreadSynchronous2([&] { overwrite = chooseConflicts(conflicts); });
-        for (auto &rel : conflicts) {
-            abort.check();
-            auto &e = entries.at(rel);
+        auto overwrite = resolveConflicts(entries, target, db, abort);
+        completed = entries.size() - overwrite.size();
+        status.set_progress(completed, entries.size() + 1);
+        for (const auto &rel : overwrite) {
             try {
-                if (overwrite.count(rel)) {
-                    queueUpload(e, true);
-                    continue;
-                }
-                auto stamp = target->stat(rel);
-                if (!stamp || stamp->key() != e.conflict->key())
-                    throw std::runtime_error(tr("skipChanged"));
-                record(e, *stamp, "adopted");
-                ++reused;
+                queueUpload(entries.at(rel));
             } catch (const exception_aborted &) {
                 throw;
             } catch (const std::exception &ex) {
                 problem(rel, ex);
+                advance();
             }
-            advance();
         }
         while (!pending.empty()) uploadNext();
-        for (auto &m : manifests) {
+    }
+    void publish(const Manifest &m, Storage &target, Db &db, abort_callback &abort) {
+        const auto [content, ready] = m.render();
+        const size_t failedPrep = m.total - m.order.size(), failedTransfer = m.order.size() - ready;
+        S incomplete;
+        if (ready < m.total) {
+            incomplete = message("incompletePlaylist", {std::to_string(ready), std::to_string(m.total),
+                                 std::to_string(failedPrep), std::to_string(failedTransfer)});
+            report += m.name + " — " + incomplete + "\n";
+            // Zero successful tracks must never masquerade as an intentionally empty source.
+            if (!ready) return;
+        }
+
+        auto existing = target.stat(m.name, abort);
+        auto history = db.query("SELECT file,stamp FROM exported WHERE device=? AND list=?", {scope, m.id});
+        // SQLite NOCASE only folds ASCII. Match the storage backends for Unicode names too.
+        auto owners = db.query("SELECT list,file FROM exported WHERE device=? AND list<>?", {scope, m.id});
+        std::erase_if(owners, [&](const auto &row) { return !sameName(row[1], m.name); });
+        if (!owners.empty()) {
+            if (existing) throw std::runtime_error(tr("playlistNameTaken"));
+            // Include non-subscribed playlists. Only the main thread may query the host.
+            bool live = false;
+            fb2k::inMainThreadSynchronous2([&] {
+                auto pm = playlist_manager_v5::get();
+                for (size_t i = 0; i < pm->get_playlist_count(); ++i) {
+                    const auto id = guid(pm->playlist_get_guid(i));
+                    for (const auto &owner : owners)
+                        if (id == owner[0]) live = true;
+                }
+            });
+            if (live) throw std::runtime_error(tr("playlistNameTaken"));
+        }
+
+        const bool same = !history.empty() && sameName(history[0][0], m.name);
+        const bool renaming = !history.empty() && !same && !existing;
+        const S &previous = renaming ? history[0][0] : m.name;
+        auto before = renaming ? target.stat(previous, abort) : existing;
+        const S digest = hasher_md5::get()->process_single(content.data(), content.size()).asString().c_str();
+        const bool tracked = before && (same || renaming);
+        bool owned = tracked && !before->digest.empty() && history[0][1] == before->key();
+        // Old records contain only metadata. They are safe to upgrade without a prompt
+        // only when the bytes are exactly what we would write.
+        if (tracked && !owned && before->digest == digest) {
+            auto legacy = *before;
+            legacy.digest.clear();
+            owned = history[0][1] == legacy.key();
+        }
+        const bool conflict = before && !owned;
+        const bool partialUpdate = !incomplete.empty() && (before || !history.empty());
+        if (conflict || partialUpdate) {
+            if (automatic) {
+                if (conflict) throw std::runtime_error(tr("syncConflict"));
+                return;
+            }
+            S prompt;
+            if (conflict) prompt = message("unverifiedPlaylist", {previous}) + "\n\n";
+            if (partialUpdate) prompt += incomplete + "\n\n";
+            prompt += message("overwritePlaylist", {renaming && before ? previous : m.name});
+            if (!confirmPlaylist(prompt)) return;
+        }
+
+        abort.check();
+        Temp tmp;
+        auto src = tmp.dir / L"playlist.m3u8";
+        bytes(src, content);
+        if (renaming && before) {
+            target.rename(previous, m.name, *before, abort);
+            existing = target.stat(m.name, abort);
+            if (!existing || existing->digest != before->digest)
+                throw std::runtime_error(tr("fileChanged"));
+        }
+        // A pure rename already has the desired bytes. Avoid a second swap on MTP.
+        auto done = renaming && existing && existing->digest == digest
+                        ? *existing : target.put(m.name, src, existing, abort);
+        if (done.digest != digest)
+            throw std::runtime_error(tr("fileChanged"));
+        // Release an orphaned name only together with a verified, successful replacement.
+        db.query("BEGIN IMMEDIATE");
+        try {
+            for (const auto &owner : owners)
+                db.query("DELETE FROM exported WHERE device=? AND list=? AND file=?",
+                         {scope, owner[0], owner[1]});
+            db.query("INSERT OR REPLACE INTO exported VALUES(?,?,?,?)", {scope, m.id, m.name, done.key()});
+            db.query("COMMIT");
+        } catch (...) {
+            db.query("ROLLBACK");
+            throw;
+        }
+        ++playlists;
+    }
+    void work(threaded_process_status &status, abort_callback &abort) {
+        auto target = connect(device);
+        Db db;
+        Entries entries;
+        std::vector<Manifest> manifests;
+        prepareLists(entries, manifests, abort);
+        uploadTracks(entries, *target, db, status, abort);
+        for (const auto &m : manifests) {
             abort.check();
             try {
-                auto history =
-                    db.query("SELECT file,stamp FROM exported WHERE device=? AND list=?", {scope, m.id});
-                auto owners = db.query(
-                    "SELECT list FROM exported WHERE device=? AND file=? COLLATE NOCASE AND list<>?",
-                    {scope, m.name, m.id});
-                if (!owners.empty())
-                    throw std::runtime_error(tr("playlistNameTaken"));
-                S content = "#EXTM3U\r\n";
-                for (auto *item : m.order)
-                    if (item->ok) {
-                        auto &s = item->song;
-                        content += "#EXTINF:" + std::to_string(s.seconds) + "," + s.title + "\r\n" + s.rel +
-                                   "\r\n";
-                    }
-                auto existing = target->stat(m.name);
-                bool owned =
-                    !history.empty() && CompareStringOrdinal(wide(history[0][0]).c_str(), -1,
-                                                             wide(m.name).c_str(), -1, TRUE) == CSTR_EQUAL;
-                if (!history.empty() && !owned && !existing) {
-                    auto old = target->stat(history[0][0]);
-                    if (old && old->key() == history[0][1]) {
-                        target->rename(history[0][0], m.name);
-                        existing = target->stat(m.name);
-                        owned = true;
-                    }
-                }
-                if (existing && !owned) {
-                    bool approved = false;
-                    fb2k::inMainThreadSynchronous2([&] {
-                        approved = MessageBoxW(core_api::get_main_window(),
-                                               wide(message("overwritePlaylist", {m.name})).c_str(),
-                                               L"Walkman Sync", MB_YESNO | MB_DEFBUTTON2) == IDYES;
-                    });
-                    if (!approved)
-                        continue;
-                }
-                Temp tmp;
-                auto src = tmp.dir / L"playlist.m3u8";
-                bytes(src, content);
-                auto done = target->put(m.name, src, existing.has_value(), abort);
-                db.query("INSERT OR REPLACE INTO exported VALUES(?,?,?,?)",
-                         {scope, m.id, m.name, done.key()});
-                ++playlists;
+                publish(m, *target, db, abort);
             } catch (const exception_aborted &) {
                 throw;
             } catch (const std::exception &e) {
                 problem(m.name, e);
             }
         }
+        status.set_progress(1, 1);
     }
     void run(threaded_process_status &status, abort_callback &abort) override {
         ComScope com;
@@ -438,7 +546,7 @@ void start(const Device &device, const std::set<S> &playlists, bool automatic, m
             popup_message::g_show(tr("busy"), "Walkman Sync");
         return;
     }
-    auto task = fb2k::service_new<Transfer>(device);
+    auto task = fb2k::service_new<Transfer>(device, automatic);
     auto pm = playlist_manager_v5::get();
     std::set<S> subscribed = playlists;
     if (tracks.get_count())

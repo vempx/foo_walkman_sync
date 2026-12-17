@@ -1,5 +1,6 @@
 #include "sync.h"
 #include <array>
+#include <foobar2000/SDK/hasher_md5.h>
 
 namespace wm {
 static std::vector<Endpoint> volumes() {
@@ -54,14 +55,32 @@ class Volume final : public Storage {
         base = vol;
         base = checked(device.root);
     }
-    std::optional<Stamp> stat(const S &rel) override {
+    std::optional<Stamp> stat(const S &rel, abort_callback &abort, bool = false) override {
         auto path = checked(rel);
         if (!fs::exists(path))
             return {};
-        return Stamp{fs::file_size(path),
-                     std::to_string(fs::last_write_time(path).time_since_epoch().count())};
+        if (!fs::is_regular_file(path))
+            throw std::runtime_error(tr("pathIsFolder"));
+        Stamp stamp{fs::file_size(path),
+                    std::to_string(fs::last_write_time(path).time_since_epoch().count())};
+        if (playlistFile(rel)) {
+            std::ifstream in(path, std::ios::binary);
+            std::array<char, 16384> buf;
+            stream_writer_hasher_md5 hash;
+            uint64_t count = 0;
+            while (in) {
+                in.read(buf.data(), buf.size());
+                hash.write(buf.data(), (size_t)in.gcount(), abort);
+                count += in.gcount();
+            }
+            if (!in.eof() || in.bad() || count != stamp.size)
+                throw std::runtime_error(tr("readFailed"));
+            stamp.digest = hash.result().asString().c_str();
+        }
+        return stamp;
     }
-    Stamp put(const S &rel, const fs::path &src, bool replace, abort_callback &abort) override {
+    Stamp put(const S &rel, const fs::path &src, const std::optional<Stamp> &expected,
+              abort_callback &abort) override {
         auto dest = checked(rel);
         fs::create_directories(dest.parent_path());
         auto stage = dest.parent_path() / wide(".walkman-" + unique() + ".part");
@@ -80,18 +99,23 @@ class Volume final : public Storage {
             out.close();
             if (fs::file_size(stage) != fs::file_size(src))
                 throw std::runtime_error(tr("stagedSize"));
+            if (stat(rel, abort) != expected)
+                throw std::runtime_error(tr("fileChanged"));
             abort.check();
             if (!MoveFileExW(stage.c_str(), dest.c_str(),
-                             MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
+                             MOVEFILE_WRITE_THROUGH | (expected ? MOVEFILE_REPLACE_EXISTING : 0)))
                 check(HRESULT_FROM_WIN32(GetLastError()), "Commit device file");
         } catch (...) {
             std::error_code ec;
             fs::remove(stage, ec);
             throw;
         }
-        return stat(rel).value();
+        return stat(rel, abort).value();
     }
-    void rename(const S &from, const S &to) override {
+    void rename(const S &from, const S &to, const Stamp &expected, abort_callback &abort) override {
+        if (stat(from, abort) != expected)
+            throw std::runtime_error(tr("fileChanged"));
+        abort.check();
         if (!MoveFileExW(checked(from).c_str(), checked(to).c_str(), MOVEFILE_WRITE_THROUGH))
             check(HRESULT_FROM_WIN32(GetLastError()), "Rename playlist");
     }

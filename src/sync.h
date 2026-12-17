@@ -10,7 +10,7 @@
 #include <set>
 #include <string>
 #include <vector>
-#include "language.h"
+#include "i18n/language.h"
 
 namespace wm {
 namespace fs = std::filesystem;
@@ -83,15 +83,25 @@ struct Endpoint {
 std::vector<Endpoint> endpoints();
 struct Stamp {
     uint64_t size;
-    S modified;
-    S key() const { return std::to_string(size) + ":" + modified; }
+    S modified, digest;
+    S key() const {
+        auto value = std::to_string(size) + ":" + modified;
+        return digest.empty() ? value : value + ":md5:" + digest;
+    }
+    bool operator==(const Stamp &) const = default;
 };
+inline bool playlistFile(const S &name) {
+    return name.size() >= 5 && !_stricmp(name.c_str() + name.size() - 5, ".m3u8");
+}
 class Storage {
   public:
     virtual ~Storage() = default;
-    virtual std::optional<Stamp> stat(const S &relative) = 0;
-    virtual Stamp put(const S &relative, const fs::path &src, bool replace, abort_callback &) = 0;
-    virtual void rename(const S &from, const S &to) = 0;
+    // Only the initial track scan may use the session's directory cache.
+    virtual std::optional<Stamp> stat(const S &relative, abort_callback &, bool cached = false) = 0;
+    // A missing expected stamp means create-only. Revalidate after staging, before replacement.
+    virtual Stamp put(const S &relative, const fs::path &src, const std::optional<Stamp> &expected,
+                      abort_callback &) = 0;
+    virtual void rename(const S &from, const S &to, const Stamp &expected, abort_callback &) = 0;
 };
 std::unique_ptr<Storage> connect(const Device &);
 std::vector<Endpoint> portableEndpoints();
