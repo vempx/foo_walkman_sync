@@ -8,7 +8,7 @@ Walkman Sync works with 32-bit and 64-bit foobar2000 for Windows. It sends track
 
 Download the package that matches **your foobar2000 installation** from [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest). Install it under **Preferences → Components**, then restart foobar2000.
 
-- For 64-bit foobar2000, choose `foo_walkman_sync.fb2k-component`.
+- For 64-bit foobar2000, choose the file ending in `-x64.fb2k-component`.
 - For 32-bit foobar2000, choose the file ending in `-x86.fb2k-component`.
 
 To enable the foobox sidebar menu, run the following command in PowerShell from your foobar2000 profile folder, then reload the panel. For 32-bit foobar2000, replace `user-components-x64` with `user-components`.

@@ -35,7 +35,7 @@ python ./walkman/tests/package-check.py x86
 - [工程文件](../foo_walkman_sync.vcxproj) 逐项列出源码，`src/` 与 `resources/` 是头文件搜索目录。新增文件时同步更新 [Visual Studio 筛选器](../foo_walkman_sync.vcxproj.filters)，测试单独运行。
 - [构建脚本](../build.ps1) 默认构建 x64，指定 `-Architecture x86` 时使用 Visual Studio 的 Win32 平台。脚本先检查对应架构输出目录中的三份 SDK 静态库，缺少时通过工程引用构建 SDK。也可用 `-PrebuiltSdkDir` 指定匹配架构的库目录。
 - 中间文件按架构分别写入 `build/walkman/x64/obj/` 和 `build/walkman/x86/obj/`。
-- 两份安装包都名为 `foo_walkman_sync.fb2k-component`，分别位于 `build/x64/` 和 `build/x86/`。64 位包的 DLL 和 `foobox/` 放在包内的 `x64/` 下，32 位包则放在包的根目录。发布时给 32 位包的文件名加上版本号和 `-x86` 后缀。
+- 本地构建的安装包都名为 `foo_walkman_sync.fb2k-component`，分别位于 `build/x64/` 和 `build/x86/`。64 位包的 DLL 和 `foobox/` 放在包内的 `x64/` 下，32 位包则放在包的根目录。发布时统一使用 `foo_walkman_sync-<版本号>-<架构>.fb2k-component`，架构为 `x64` 或 `x86`。
 
 ## 测试目录的使用
 

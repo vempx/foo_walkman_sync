@@ -8,7 +8,7 @@
 
 从 [Releases](https://github.com/vempx/foo_walkman_sync/releases/latest) 下载与 **foobar2000 位数**匹配的安装包，在「参数选项 → 组件」中安装并重启。
 
-- 64 位请选择 `foo_walkman_sync.fb2k-component`。
+- 64 位请选择文件名以 `-x64.fb2k-component` 结尾的安装包。
 - 32 位请选择文件名以 `-x86.fb2k-component` 结尾的安装包。
 
 如需使用 foobox 左侧播放列表菜单，在 foobar2000 配置目录的 PowerShell 中运行以下命令，然后重新加载面板。32 位版请将 `user-components-x64` 改为 `user-components`。
